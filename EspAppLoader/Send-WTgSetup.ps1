@@ -1,10 +1,17 @@
 param(
     [Parameter(Mandatory = $true)][string]$Port,
     [Parameter(Mandatory = $true)][string]$Path,
+    [switch]$Private,
     [switch]$Replace
 )
 
 $ErrorActionPreference = 'Stop'
+$target = '/setup.cfg'
+$startCommand = 'uploadsetup'
+if ($Private) {
+    $target = '/setup.private.cfg'
+    $startCommand = 'uploadprivate'
+}
 $filePath = (Resolve-Path -LiteralPath $Path).ProviderPath
 $bytes = [System.IO.File]::ReadAllBytes($filePath)
 if ($bytes.Length -eq 0 -or $bytes.Length -gt 16384) {
@@ -45,7 +52,7 @@ try {
     Start-Sleep -Milliseconds 750
     $serial.DiscardInBuffer()
 
-    $begin = "uploadsetup $($bytes.Length)"
+    $begin = "$startCommand $($bytes.Length)"
     if ($Replace) { $begin += ' replace' }
     Send-SetupFrame $begin 'OK uploadsetup ready'
     $started = $true
@@ -62,9 +69,9 @@ try {
         $hex = [System.BitConverter]::ToString($bytes, $offset, $count).Replace('-', '')
         Send-SetupFrame "uploadsetup-data $hex" 'OK uploadsetup data'
     }
-    Send-SetupFrame 'uploadsetup-end' 'OK uploadsetup saved /setup.cfg'
+    Send-SetupFrame 'uploadsetup-end' "OK uploadsetup saved $target"
     $started = $false
-    Write-Output "Saved $($bytes.Length) bytes to /setup.cfg on $Port."
+    Write-Output "Saved $($bytes.Length) bytes to $target on $Port."
 } finally {
     if ($started -and $serial.IsOpen) {
         try { $serial.WriteLine('uploadsetup-abort') } catch { }

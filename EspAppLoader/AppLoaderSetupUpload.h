@@ -12,12 +12,9 @@ public:
 
   // Resolve an interrupted replacement before WTg can boot.
   bool recover() {
-    if (SD.exists(kBackupPath)) {
-      const bool recovered = SD.exists(kSetupPath)
-          ? SD.remove(kBackupPath) : SD.rename(kBackupPath, kSetupPath);
-      if (!recovered) return false;
-    }
-    return !SD.exists(kStagePath) || SD.remove(kStagePath);
+    const bool publicRecovered = recoverPaths(publicPaths_);
+    const bool privateRecovered = recoverPaths(privatePaths_);
+    return publicRecovered && privateRecovered;
   }
 
   void poll(AppLoaderCmdChannel &serial) {
@@ -26,7 +23,9 @@ public:
     }
   }
 
-  void begin(const char *argument, bool sdReady, AppLoaderCmdChannel &serial) {
+  void begin(const char *argument, bool sdReady, AppLoaderCmdChannel &serial,
+             bool privateConfig = false) {
+    paths_ = privateConfig ? &privatePaths_ : &publicPaths_;
     unsigned long length = 0;
     char option[16] = {};
     char extra = '\0';
@@ -34,19 +33,20 @@ public:
         ? sscanf(argument, "%lu %15s %c", &length, option, &extra) : 0;
     replace_ = fields == 2 && strcmp(option, "replace") == 0;
     if ((fields != 1 && !replace_) || length == 0 || length > kMaxBytes) {
-      serial.write("ERR usage: uploadsetup <bytes> [replace]\r\n");
+      serial.write(privateConfig ? "ERR usage: uploadprivate <bytes> [replace]\r\n"
+                                 : "ERR usage: uploadsetup <bytes> [replace]\r\n");
       return;
     }
-    if (!sdReady || !recover()) {
+    if (!sdReady || !recoverPaths(*paths_)) {
       serial.write("ERR uploadsetup SD unavailable or recovery failed\r\n");
       return;
     }
-    if (!replace_ && SD.exists(kSetupPath)) {
-      serial.write("ERR uploadsetup /setup.cfg exists. Use replace to overwrite it.\r\n");
+    if (!replace_ && SD.exists(paths_->target)) {
+      serial.write("ERR uploadsetup file exists. Use replace to overwrite it.\r\n");
       return;
     }
 
-    staged_ = SD.open(kStagePath, FILE_WRITE);
+    staged_ = SD.open(paths_->stage, FILE_WRITE);
     if (!staged_) {
       serial.write("ERR uploadsetup could not create staging file\r\n");
       return;
@@ -102,9 +102,27 @@ public:
   }
 
 private:
-  static constexpr const char *kSetupPath = "/setup.cfg";
-  static constexpr const char *kStagePath = "/setup.cfg.upload";
-  static constexpr const char *kBackupPath = "/setup.cfg.upload-backup";
+  struct Paths {
+    const char *target;
+    const char *stage;
+    const char *backup;
+    const char *savedReply;
+  };
+  const Paths publicPaths_{SETUP_CFG_PATH, "/setup.cfg.upload", "/setup.cfg.upload-backup",
+                          "OK uploadsetup saved /setup.cfg\r\n"};
+  const Paths privatePaths_{PRIVATE_SETUP_CFG_PATH, PRIVATE_SETUP_STAGE_PATH, PRIVATE_SETUP_BACKUP_PATH,
+                           "OK uploadsetup saved /setup.private.cfg\r\n"};
+  const Paths *paths_ = &publicPaths_;
+
+  static bool recoverPaths(const Paths &paths) {
+    if (SD.exists(paths.backup)) {
+      const bool recovered = SD.exists(paths.target)
+          ? SD.remove(paths.backup) : SD.rename(paths.backup, paths.target);
+      if (!recovered) return false;
+    }
+    return !SD.exists(paths.stage) || SD.remove(paths.stage);
+  }
+
   static constexpr size_t kMaxBytes = 16384;
   File staged_;
   bool replace_ = false;
@@ -133,12 +151,12 @@ private:
 
   void abort(AppLoaderCmdChannel &serial, const char *message) {
     staged_.close();
-    SD.remove(kStagePath);
+    SD.remove(paths_->stage);
     serial.write(message);
   }
 
   bool verifyStage() {
-    File input = SD.open(kStagePath, FILE_READ);
+    File input = SD.open(paths_->stage, FILE_READ);
     if (!input || input.size() != expectedBytes_) return false;
 
     mbedtls_sha256_context sha;
@@ -164,21 +182,21 @@ private:
       abort(serial, "ERR uploadsetup byte count or SHA-256 mismatch\r\n");
       return;
     }
-    const bool existing = SD.exists(kSetupPath);
-    if (existing && (!replace_ || !SD.rename(kSetupPath, kBackupPath))) {
-      abort(serial, "ERR uploadsetup could not back up existing /setup.cfg\r\n");
+    const bool existing = SD.exists(paths_->target);
+    if (existing && (!replace_ || !SD.rename(paths_->target, paths_->backup))) {
+      abort(serial, "ERR uploadsetup could not back up existing config\r\n");
       return;
     }
-    if (!SD.rename(kStagePath, kSetupPath)) {
-      if (existing && !SD.rename(kBackupPath, kSetupPath)) {
-        abort(serial, "ERR uploadsetup install failed; original kept as /setup.cfg.upload-backup\r\n");
+    if (!SD.rename(paths_->stage, paths_->target)) {
+      if (existing && !SD.rename(paths_->backup, paths_->target)) {
+        abort(serial, "ERR uploadsetup install failed; original kept in backup file\r\n");
       } else {
         abort(serial, "ERR uploadsetup install failed\r\n");
       }
       return;
     }
-    if (existing) SD.remove(kBackupPath);
-    serial.write("OK uploadsetup saved /setup.cfg\r\n");
+    if (existing) SD.remove(paths_->backup);
+    serial.write(paths_->savedReply);
   }
 };
 

@@ -20,6 +20,7 @@
 #include "WTgPlatform.h"
 #include "AppLoaderSerialVw.h"
 #include "AppLoaderWebVw.h"
+#include "WebFileManager.h"
 
 namespace esp_apploader {
 
@@ -149,6 +150,7 @@ public:
     setupUpload_.poll(serial_);
     cmdMgr_.poll();
     if (uploadModeActive_) webServer_.handleClient();
+    sdFileManager_.loop();
     delay(2);
   }
 
@@ -171,6 +173,11 @@ private:
   AppLoaderAppRepoMdl repo_;                  // SD application-image repository.
   AppLoaderAppValidator validator_;        // Source and flashed-image validator.
   AppLoaderAppInstaller installer_;        // OTA writer for the app0 partition.
+  WfmStorageFS sdFileStorage_{SD, "SD", []() { return SD.totalBytes(); },
+                              []() { return SD.usedBytes(); }};
+  WebFileManager sdFileManager_{sdFileStorage_};
+  char sdManagerSsid_[32] = {};
+  char sdManagerPassword_[64] = {};
   WebServer webServer_{80};          // Local addapp upload server.
   RTC_DS3231 rtc_;                   // DS3231 wall clock and BLE-trust time source.
   WTgBoardBringupMgr boardBringup_;     // WaterThing 0.5 peripheral bring-up tests.
@@ -386,6 +393,16 @@ private:
       channel.write("ERR no USB setup upload in progress.\r\n");
       return;
     }
+    if (sdFileManager_.started()) {
+      if (strcasecmp(command, "exitsdmanager") == 0) {
+        stopSdManager(channel);
+      } else if (strcasecmp(command, "sdmanager") == 0) {
+        reportSdManager(channel);
+      } else {
+        channel.write("ERR SD file manager active; run exitsdmanager first.\r\n");
+      }
+      return;
+    }
     echoCommand(command, channel);
 
     if (confirmationPending_) {
@@ -426,14 +443,20 @@ private:
     if (strcasecmp(command, "bringup?") == 0) return bringupCommand(channel);
     if (strcasecmp(command, "setrtc") == 0) return setRtcCommand(argument, channel);
     if (strcasecmp(command, "unixtime") == 0) return setRtcUnixCommand(argument, channel);
-    if (strcasecmp(command, "uploadsetup") == 0) {
+    const bool privateUpload = strcasecmp(command, "uploadprivate") == 0;
+    if (privateUpload || strcasecmp(command, "uploadsetup") == 0) {
       if (&channel != &serial_) {
         channel.write("ERR uploadsetup requires USB serial.\r\n");
       } else if (uploadModeActive_) {
         channel.write("ERR run exitaddapp before uploadsetup.\r\n");
       } else {
-        setupUpload_.begin(argument, repo_.ready(), serial_);
+        setupUpload_.begin(argument, repo_.ready(), serial_, privateUpload);
       }
+      return;
+    }
+    if (strcasecmp(command, "sdmanager") == 0) return startSdManager(argument, channel);
+    if (strcasecmp(command, "exitsdmanager") == 0) {
+      channel.write("SD file manager is inactive.\r\n");
       return;
     }
     if (strcasecmp(command, "addapp") == 0) return addAppCommand(argument, channel);
@@ -679,6 +702,8 @@ private:
       "  unixtime UNIX_TIME     Set DS3231 from Unix seconds\r\n"
       "  addapp                 Start local Wi-Fi application upload page\r\n"
       "  exitaddapp             Stop upload page and Wi-Fi access point\r\n"
+      "  sdmanager              Start SD file manager over Wi-Fi\r\n"
+      "  exitsdmanager          Stop SD file manager and its access point\r\n"
       "  startup <file|number>  Transactionally select Default_App\r\n"
       "  verify <file|number>   Validate and identify an SD image\r\n"
       "  verify default         Validate Default_App from /boot.cfg\r\n"
@@ -695,7 +720,8 @@ private:
       "    Close Serial Monitor. In PowerShell, run:\r\n"
       "    .\\Send-WTgSetup.ps1 -Port COM5 -Path \".\\setup.cfg\"\r\n"
       "    Use your board's COM port. Add -Replace to overwrite an existing file.\r\n"
-      "    The script sends uploadsetup for you. Run only the PowerShell command.\r\n");
+      "    Add -Private with setup.private.cfg to upload the private config.\r\n"
+      "    The script sends the USB commands for you.\r\n");
   }
 
   void printStatus(AppLoaderCmdChannel &channel) {
@@ -821,6 +847,80 @@ private:
     if (!resolveArgument(argument, filename, channel)) return;
     AppLoaderAppImage image;
     validate(filename, image, channel);
+  }
+
+  void startSdManager(const char *argument, AppLoaderCmdChannel &channel) {
+    if (argument != nullptr && *argument != '\0') {
+      channel.write("ERR sdmanager takes no arguments.\r\n");
+      return;
+    }
+    if (uploadModeActive_ || !repo_.ready()) {
+      channel.write("ERR sdmanager requires a mounted SD card and inactive addapp.\r\n");
+      return;
+    }
+
+    snprintf(sdManagerSsid_, sizeof(sdManagerSsid_), "EspAppLoader-SD-%d", identity_.unitNum());
+    if (!readSdManagerPassword()) {
+      channel.write("ERR sdmanager requires an 8-63 character Wi-Fi password in /setup.private.cfg.\r\n");
+      return;
+    }
+    WiFi.mode(WIFI_AP);
+    sdFileStorage_.begin();
+    sdFileManager_.setAuth("admin", sdManagerPassword_);
+    if (!WiFi.softAP(sdManagerSsid_, sdManagerPassword_) ||
+        !sdFileManager_.setName("EspAppLoader SD").begin()) {
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_OFF);
+      memset(sdManagerPassword_, 0, sizeof(sdManagerPassword_));
+      channel.write("ERR could not start the SD file manager.\r\n");
+      return;
+    }
+    reportSdManager(channel);
+  }
+
+  bool readSdManagerPassword() {
+    memset(sdManagerPassword_, 0, sizeof(sdManagerPassword_));
+    File cfg = SD.open(PRIVATE_SETUP_CFG_PATH, FILE_READ);
+    if (!cfg) return false;
+
+    while (cfg.available()) {
+      const String line = cfg.readStringUntil('\n');
+      const int equals = line.indexOf('=');
+      if (equals < 0) continue;
+      String key = line.substring(0, equals);
+      key.trim();
+      if (!key.equalsIgnoreCase("WiFi_Pass") &&
+          !key.equalsIgnoreCase("WiFi_Password")) continue;
+
+      String password = line.substring(equals + 1);
+      password.trim();
+      if (password.length() < 8 || password.length() >= sizeof(sdManagerPassword_)) {
+        return false;
+      }
+      for (size_t i = 0; i < password.length(); ++i) {
+        if (password[i] < 32 || password[i] > 126) return false;
+      }
+      password.toCharArray(sdManagerPassword_, sizeof(sdManagerPassword_));
+      return true;
+    }
+    return false;
+  }
+
+  void reportSdManager(AppLoaderCmdChannel &channel) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "Wi-Fi SSID: %s\r\nOpen http://%s/\r\nWeb login: admin\r\n"
+             "Use the Wi-Fi password in /setup.private.cfg for both logins.\r\n",
+             sdManagerSsid_, WiFi.softAPIP().toString().c_str());
+    channel.write(line);
+  }
+
+  void stopSdManager(AppLoaderCmdChannel &channel) {
+    sdFileManager_.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
+    memset(sdManagerPassword_, 0, sizeof(sdManagerPassword_));
+    channel.write("SD file manager stopped.\r\n");
   }
 
   void addAppCommand(const char *argument, AppLoaderCmdChannel &channel) {

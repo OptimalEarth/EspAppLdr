@@ -25,8 +25,8 @@
 */
 
 #define ESP_APPLOADER_NAME       "EspAppLoader"
-#define ESP_APPLOADER_VERSION    "2026-11-23-5"
-#define ESP_APPLOADER_BUILD_ID   "2026-11-23-5"
+#define ESP_APPLOADER_VERSION    "2026-12-03-3"
+#define ESP_APPLOADER_BUILD_ID   "2026-12-03-3"
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -100,6 +100,9 @@ static constexpr char INSTALLED_TMP_PATH[] = "/apploader/installed.tmp";
 static constexpr char TRANSACTION_CFG_PATH[] = "/apploader/install_transaction.cfg";
 static constexpr char TRANSACTION_TMP_PATH[] = "/apploader/install_transaction.tmp";
 static constexpr char SETUP_CFG_PATH[] = "/setup.cfg";
+static constexpr char PRIVATE_SETUP_CFG_PATH[] = "/setup.private.cfg";
+static constexpr char PRIVATE_SETUP_STAGE_PATH[] = "/SDPRIV.TMP";
+static constexpr char PRIVATE_SETUP_BACKUP_PATH[] = "/SDPRIV.BAK";
 
 // Default WTg profile roles; configurable in AppLoaderConfig.h.
 // Explicit roles for this firmware version. Do not use a generic "next OTA"
