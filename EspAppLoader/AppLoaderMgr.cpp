@@ -9,6 +9,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "AppLoaderMgr.h"
+#include "AppLoaderSetupUpload.h"
 #include "AppLoaderMdl.h"
 #include "AppLoaderFlashImageMgr.h"
 #include "AppLoaderStartupPolicy.h"
@@ -43,9 +44,13 @@ public:
     if (!repo_.begin()) {
       serial_.write("SD unavailable. Checking startup fallback.\r\n");
     }
+    const bool setupRecoveryFailed = repo_.ready() && !setupUpload_.recover();
+    if (setupRecoveryFailed) {
+      serial_.write("WARNING: setup.cfg upload recovery could not complete.\r\n");
+    }
     // Check the pin again after SD setup so a recovery request made during
     // initialization can still suppress automatic handoff.
-    const bool recoveryRequested = recoveryPinLow ||
+    const bool recoveryRequested = setupRecoveryFailed || recoveryPinLow ||
         digitalRead(BLE_ENABLE_BUTTON_PIN) == LOW ||
         (repo_.ready() && SD.exists(ESP_APPLOADER_RECOVERY_MARKER));
     provisioningStateReady_ = provisioningState_.load(provisioningRecord_);
@@ -141,6 +146,7 @@ public:
     bleAuth_.poll();
     handleBleAuthEvents();
     if (bleAuth_.disconnectRequired()) ble_.disconnect();
+    setupUpload_.poll(serial_);
     cmdMgr_.poll();
     if (uploadModeActive_) webServer_.handleClient();
     delay(2);
@@ -150,6 +156,7 @@ private:
   AppLoaderSerialCmdChannel serial_;       // Always-available USB command transport.
   AppLoaderBleCmdChannel ble_;             // Gesture-controlled BLE command transport.
   AppLoaderBleAuth bleAuth_;               // Authorization state for the BLE session.
+  AppLoaderSetupUpload setupUpload_;          // USB-to-SD setup.cfg transfer.
   AppLoaderCmdMgr cmdMgr_;                 // Common dispatcher for both transports.
   AppLoaderIdentityMdl identity_;          // Hardware UID and configured unit number.
   AppLoaderBootCfgMdl bootCfg_;               // SD/NVS startup-application selection.
@@ -369,6 +376,16 @@ private:
         : "AUTH FAILED: BLE connection will be closed.\r\n");
       return;
     }
+    if (setupUpload_.active()) {
+      if (&channel == &serial_) setupUpload_.receive(command, serial_);
+      else channel.write("ERR USB setup upload in progress.\r\n");
+      return;
+    }
+    // Transfer frames can contain credentials. Never echo them, even on retry.
+    if (strncasecmp(command, "uploadsetup-", 12) == 0) {
+      channel.write("ERR no USB setup upload in progress.\r\n");
+      return;
+    }
     echoCommand(command, channel);
 
     if (confirmationPending_) {
@@ -409,6 +426,16 @@ private:
     if (strcasecmp(command, "bringup?") == 0) return bringupCommand(channel);
     if (strcasecmp(command, "setrtc") == 0) return setRtcCommand(argument, channel);
     if (strcasecmp(command, "unixtime") == 0) return setRtcUnixCommand(argument, channel);
+    if (strcasecmp(command, "uploadsetup") == 0) {
+      if (&channel != &serial_) {
+        channel.write("ERR uploadsetup requires USB serial.\r\n");
+      } else if (uploadModeActive_) {
+        channel.write("ERR run exitaddapp before uploadsetup.\r\n");
+      } else {
+        setupUpload_.begin(argument, repo_.ready(), serial_);
+      }
+      return;
+    }
     if (strcasecmp(command, "addapp") == 0) return addAppCommand(argument, channel);
     if (strcasecmp(command, "exitaddapp") == 0) return stopAddAppMode(channel);
     if (strcasecmp(command, "startup") == 0) return startupCommand(argument, channel);
@@ -662,7 +689,13 @@ private:
       "  bootapp                Boot the SD-managed operational image\r\n"
       "  logs?                  Show AppLoader event log\r\n"
       "  reboot                 Restart the AppLoader\r\n"
-      "  help?                  Show this help\r\n");
+      "  help?                  Show this help\r\n"
+      "\r\n  Automation Cmds:\r\n"
+      "  Upload setup.cfg from your PC over USB serial:\r\n"
+      "    Close Serial Monitor. In PowerShell, run:\r\n"
+      "    .\\Send-WTgSetup.ps1 -Port COM5 -Path \".\\setup.cfg\"\r\n"
+      "    Use your board's COM port. Add -Replace to overwrite an existing file.\r\n"
+      "    The script sends uploadsetup for you. Run only the PowerShell command.\r\n");
   }
 
   void printStatus(AppLoaderCmdChannel &channel) {
