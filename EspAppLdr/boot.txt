@@ -1,0 +1,2 @@
+Boot_Protocol_Version=1
+Default_App=WTg1_2_McKechnie.bin
