@@ -89,9 +89,9 @@ static constexpr uint32_t BLE_MODE_LED_OFF_US = 1000000UL;
 // SD-card directory and transactional-file locations used by AppLoader.
 static constexpr char APPS_DIR[] = "/apps";
 static constexpr char INCOMING_DIR[] = "/apps/.incoming";
-static constexpr char BOOT_CFG_PATH[] = "/boot.cfg";
-static constexpr char BOOT_CFG_TMP_PATH[] = "/boot.cfg.new";
-static constexpr char BOOT_CFG_BACKUP_PATH[] = "/boot.cfg.bak";
+static constexpr char BOOT_CFG_PATH[] = "/boot.txt";
+static constexpr char BOOT_CFG_TMP_PATH[] = "/boot.txt.new";
+static constexpr char BOOT_CFG_BACKUP_PATH[] = "/boot.txt.bak";
 static constexpr char APPLOADER_DIR[] = "/apploader";
 static constexpr char EVENT_LOG_PATH[] = "/apploader/apploader.log";
 static constexpr char INSTALL_LOG_PATH[] = "/apploader/install_history_v2.csv";
